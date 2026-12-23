@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>本地保存位置</title>
+    <link rel="stylesheet" href="src/popup.css">
+  </head>
+  <body>
+    <main class="app">
+      <h1>本地保存位置</h1>
+      <p>保存 Notes 时，同时向 Google Drive 和本机保存相同的 Markdown 内容。</p>
+      <p id="directoryStatus" class="message" role="status" aria-live="polite">正在读取文件夹设置...</p>
+      <div class="actions">
+        <button id="chooseDirectory" type="button">选择文件夹 / 重新授权</button>
+        <button id="resetDirectory" type="button">使用下载目录</button>
+      </div>
+      <p class="field">默认保存到浏览器下载目录下的 page-notes。选择其他文件夹后，后续保存会写入该文件夹。</p>
+      <p>浏览器仅提供所选文件夹名称。重名文件会另存为带编号的新文件。</p>
+    </main>
+    <script src="src/local-notes-settings.mjs" type="module"></script>
+  </body>
+</html>
