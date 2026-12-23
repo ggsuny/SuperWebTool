@@ -11,7 +11,7 @@
       <header class="header">
         <div>
           <h1>页面阅读助手</h1>
-          <p>翻译、总结、笔记保存到本地。</p>
+          <p>翻译、总结，笔记保存到 Google Drive 和本机。</p>
         </div>
         <span id="statusDot" class="status-dot" title="状态"></span>
       </header>
@@ -192,9 +192,13 @@
 
           <label class="field">
             <span>Markdown 保存目录</span>
-            <input id="saveDir" placeholder="page-notes">
+            <input id="saveDir" type="hidden"><a href="https://drive.google.com/drive/folders/11aUi4i0rCYJjFp5VhbJiTd84RSXJYM_j" target="_blank" rel="noopener noreferrer">Google Drive / Notes</a>
           </label>
-          <p class="hint">保存目录是“下载”文件夹下的子目录，例如 page-notes/citadel。</p>
+          <p class="hint">Markdown 上传到此文件夹，同时保存本地副本。请先授权 Google Drive。</p>
+          <div class="actions"><button id="driveConnectBtn" type="button">授权 Google Drive</button><button id="driveDisconnectBtn" type="button" hidden>断开授权</button></div>
+          <div class="actions"><button id="localNotesSettingsBtn" type="button">本地保存位置</button></div>
+          <p class="hint">默认保存到下载目录 / page-notes，可选择其他文件夹。</p>
+          <p id="driveStatus" class="hint" role="status" aria-live="polite">正在检查 Google Drive 授权...</p>
         </section>
       </section>
 

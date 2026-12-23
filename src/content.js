@@ -16,6 +16,7 @@ const PROCESSED_ATTR      = "data-pit-processed";
 const EMPTY_PARAGRAPH_ATTR = "data-pit-empty-paragraph";
 const PDF_SOURCE_ATTR     = "data-pit-pdf-source";
 const MAX_BLOCKS_PER_RUN  = 500;
+const X_CONTENT_WAIT_MS = 4000;
 const MAX_PDFS_PER_PAGE   = 3;
 const MAX_PDF_PARAGRAPHS_PER_FILE = 120;
 const TRANSLATION_CHUNK_LENGTH = 600;
@@ -37,6 +38,8 @@ const STREAM_RENDER_INTERVAL_MS  = 40;
 const OVERVIEW_TIMEOUT_MS        = 22000;
 const OLLAMA_CONCURRENCY         = 1;
 const ONLINE_CONCURRENCY         = 4;
+const ANT_LING_CONCURRENCY       = 2;
+const ANT_LING_PARA_TIMEOUT_MS   = 45000;
 const TWEET_GENERATION_TIMEOUT_MS = 45000;
 const DEV_RELOAD_POLL_MS = 1200;
 
@@ -206,6 +209,9 @@ window.addEventListener("resize", scheduleHoverNotePositionSync);
 setInterval(() => {
   if (lastSeenUrl === location.href) return;
   lastSeenUrl = location.href;
+  if (isXPage() && window.__pitRun__ && window.__pitRun__.url !== location.href) {
+    cancelRun(window.__pitRun__);
+  }
   removeHoverNoteComposer(true);
   hoverNoteResizeObserver?.disconnect();
   hoverNoteComposers = new Map();
@@ -242,12 +248,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === "GET_PAGE_BUNDLE") {
-    try {
-      sendResponse({ ok: true, ...getPageBundle() });
-    } catch (err) {
-      sendResponse({ ok: false, error: err?.message || String(err) });
-    }
-    return false;
+    readPageBundle()
+      .then((page) => sendResponse({ ok: true, ...page }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
   }
 
   if (message?.type === "SUMMARY_PAGE") {
@@ -284,7 +288,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function translatePage(settings) {
   // 取消上一次未完成的翻译
   if (window.__pitRun__) cancelRun(window.__pitRun__);
-  const run = { cancelled: false, controllers: new Set(), ports: new Set() };
+  const run = { cancelled: false, controllers: new Set(), ports: new Set(), url: location.href };
   window.__pitRun__ = run;
   prewarmOllamaForSettings(settings);
 
@@ -294,8 +298,18 @@ async function translatePage(settings) {
   translationAttemptCounts = new WeakMap();
 
   const pdfResult = await ensurePdfContentSections();
-  const allBlocks = collectBlocks();
+  const xBlocks = isXPage() ? await waitForXBlocks(run) : null;
+  const allBlocks = collectBlocks(xBlocks);
+  if (run.cancelled || (isXPage() && run.url !== location.href)) {
+    return { translated: 0, cancelled: true, message: "已取消翻译。" };
+  }
   if (!allBlocks.length) {
+    if (xBlocks) {
+      const message = xBlocks.length
+        ? "已读取 X 帖子，当前没有需要翻译的正文。"
+        : "尚未读取到 X 帖子正文，请等帖子加载后重试。";
+      return { translated: 0, message };
+    }
     return { translated: 0, message: pdfResult.message || "未找到适合翻译的正文段落。" };
   }
   lastArticleSnapshot = createArticleSnapshot(allBlocks);
@@ -323,7 +337,8 @@ async function translatePage(settings) {
 
   const finishTranslationRun = async () => {
     await auditAndTranslateMissingBlocks(settings, run, style);
-    if (!run.cancelled) startOverviewAfterTranslation();
+    if (isXPage() && run.url !== location.href) return;
+    if (!run.cancelled && !run.rateLimited) startOverviewAfterTranslation();
   };
 
   // 未缓存 → 后台队列翻译。只在段落真正开始翻译时插入 DOM，避免大页面一次性重排。
@@ -359,11 +374,14 @@ function cancelRun(run) {
 // ─── 首屏优先流式翻译队列 ─────────────────────────────────────
 async function streamAll(blocks, settings, run, style) {
   const resolved = { ...DEFAULT_OLLAMA, ...settings };
-  const concurrency = resolved.provider !== "ollama" ? ONLINE_CONCURRENCY : OLLAMA_CONCURRENCY;
+  const concurrency = {
+    ollama: OLLAMA_CONCURRENCY,
+    antLing: ANT_LING_CONCURRENCY
+  }[resolved.provider] || ONLINE_CONCURRENCY;
   let cursor = 0;
 
   await Promise.all(Array.from({ length: concurrency }, async () => {
-    while (!run.cancelled && cursor < blocks.length) {
+    while (!run.cancelled && !run.rateLimited && cursor < blocks.length) {
       const block = blocks[cursor];
       cursor += 1;
       if (!document.contains(block.element)) continue;
@@ -373,18 +391,27 @@ async function streamAll(blocks, settings, run, style) {
 }
 
 async function auditAndTranslateMissingBlocks(settings, run, style) {
-  for (let pass = 0; pass < MAX_MISSING_TRANSLATION_PASSES && !run.cancelled; pass += 1) {
-    const missingBlocks = collectMissingLongBlocks()
+  for (let pass = 0; pass < MAX_MISSING_TRANSLATION_PASSES && !run.cancelled && !run.rateLimited; pass += 1) {
+    if (isXPage() && run.url !== location.href) return;
+    const missingBlocks = collectMissingBlocks()
       .filter((block) => (translationAttemptCounts.get(block.element) || 0) < MAX_TRANSLATION_ATTEMPTS)
       .slice(0, MAX_BLOCKS_PER_RUN);
 
     if (!missingBlocks.length) return;
-    console.info(`[PIT] 漏译检查第 ${pass + 1} 轮：补译 ${missingBlocks.length} 个长段落`);
+    console.info(`[PIT] 漏译检查第 ${pass + 1} 轮：补译 ${missingBlocks.length} 段`);
     await streamAll(prioritizeBlocksByViewport(missingBlocks), settings, run, style);
   }
 }
 
-function collectMissingLongBlocks() {
+function collectMissingBlocks() {
+  if (isXPage()) {
+    // X 可能在首批翻译期间加载短回复。沿用正文范围，避免补译整张帖子卡片。
+    const missing = collectBlocks().filter(({ element, text }) =>
+      (translationAttemptCounts.get(element) || 0) < MAX_TRANSLATION_ATTEMPTS
+      && !hasValidCompletedTranslation(element, text));
+    for (const { element } of missing) restoreStaleReplacementBeforeRetry(element);
+    return missing;
+  }
   const root = findBestArticleContentRoot() || document.body;
   if (!(root instanceof Element)) return [];
 
@@ -411,8 +438,7 @@ function collectMissingLongBlocks() {
     });
 }
 
-function hasValidCompletedTranslation(element) {
-  const sourceText = extractOriginalTextForBundle(element);
+function hasValidCompletedTranslation(element, sourceText = extractOriginalTextForBundle(element)) {
   const candidates = [
     element.querySelector(`:scope > .${TRANSLATION_CLASS}[data-state="done"], :scope .${REPLACED_CLASS}[data-state="done"]`),
     element.nextElementSibling?.matches?.(`.${TRANSLATION_CLASS}[data-state="done"]`)
@@ -510,6 +536,11 @@ async function streamBlock(block, settings, run, style) {
     if (block.text && finalText) setCacheEntry(block.text, finalText);
   } catch (err) {
     if (!run.cancelled) {
+      if (settings.provider === "antLing" && err?.message?.startsWith("蚂蚁百灵 API 请求失败（HTTP 429）")) {
+        run.rateLimited = true;
+        const panel = getActiveReaderPanel();
+        if (panel) setPanelStatus(panel, humanizeStreamError(err, settings));
+      }
       console.warn("[PIT] translation failed", err);
       if (!restoreOriginalBlockAfterFailedReplacement(block, node)) {
         node.dataset.state = "error";
@@ -536,7 +567,7 @@ async function streamOneParagraph(text, settings, onChunk, run) {
     let accumulated = "";
     const timer = setTimeout(() => {
       finish(() => reject(new Error("API stream timeout")));
-    }, OLLAMA_PARA_TIMEOUT_MS);
+    }, settings.provider === "antLing" ? ANT_LING_PARA_TIMEOUT_MS : OLLAMA_PARA_TIMEOUT_MS);
 
     function finish(callback) {
       if (settled) return;
@@ -1001,10 +1032,16 @@ function createArticleSnapshot(blocks) {
   };
 }
 
-function getPageBundle() {
-  const snapshot = lastArticleSnapshot?.blocks?.length
+async function readPageBundle() {
+  if (!isXPage()) return getPageBundle();
+  return getPageBundle(await waitForXBlocks());
+}
+
+function getPageBundle(currentBlocks) {
+  // X 的虚拟列表会在同一 URL 下替换帖子，翻译快照也不包含被跳过的中文原帖。
+  const snapshot = !isXPage() && lastArticleSnapshot?.blocks?.length
     ? lastArticleSnapshot
-    : createArticleSnapshot(collectBundleBlocks());
+    : createArticleSnapshot(currentBlocks || collectBundleBlocks());
   lastArticleSnapshot = snapshot;
 
   const blocks = snapshot.blocks.map((block) => ({
@@ -1136,7 +1173,8 @@ function normalizeReaderPanelSingleton(preferredPanel = null) {
 }
 
 function openAskPanel(settings = {}, options = {}) {
-  const resolvedSettings = { ...DEFAULT_OLLAMA, ...lastKnownSettings, ...settings };
+  const merged = { ...DEFAULT_OLLAMA, ...lastKnownSettings, ...settings };
+  const resolvedSettings = migratePanelGroqModel(merged.provider, merged);
   lastKnownSettings = resolvedSettings;
   const shouldShow = options.visible !== false;
   let panel = normalizeReaderPanelSingleton(getActiveReaderPanel());
@@ -1217,7 +1255,11 @@ function openAskPanel(settings = {}, options = {}) {
     '</div>',
     '<label class="pit-reader-toggle"><input class="pit-panel-auto-open" type="checkbox"> 打开网页后自动显示面板</label>',
     '<label class="pit-reader-field"><span>总结注意点</span><textarea class="pit-panel-summary-prompt" rows="4" placeholder="例如：重点关注市场观点、风险、作者给出的建议。"></textarea></label>',
-    '<label class="pit-reader-field"><span>Markdown 保存目录</span><input class="pit-panel-save-dir" placeholder="WebNotes"><small class="pit-reader-help">只能填写 Chrome 下载目录下的子文件夹，例如 WebNotes，不能填写 /Users/... 绝对路径。</small></label>',
+    '<label class="pit-reader-field"><span>Markdown 保存目录</span><input class="pit-panel-save-dir" type="hidden"><a href="https://drive.google.com/drive/folders/11aUi4i0rCYJjFp5VhbJiTd84RSXJYM_j" target="_blank" rel="noopener noreferrer">Google Drive / Notes</a><small class="pit-reader-help">Markdown 上传到此文件夹，同时保存本地副本。请先授权 Google Drive。</small></label>',
+    '<div class="pit-reader-actions"><button class="pit-reader-secondary pit-drive-connect" type="button">授权 Google Drive</button><button class="pit-reader-secondary pit-drive-disconnect" type="button">断开授权</button></div>',
+    '<div class="pit-reader-actions"><button class="pit-reader-secondary pit-local-notes-settings" type="button">本地保存位置</button></div>',
+    '<small class="pit-reader-help">默认保存到下载目录 / page-notes，可选择其他文件夹。</small>',
+    '<p class="pit-reader-help pit-drive-status" role="status" aria-live="polite">正在检查 Google Drive 授权...</p>',
     '</div>',
     '</section>',
     '<div class="pit-ask-composer">',
@@ -1245,6 +1287,24 @@ function openAskPanel(settings = {}, options = {}) {
     focusWithoutPageScroll(panel.querySelector(".pit-panel-note"));
   }
   return panel;
+}
+
+async function updateDriveAuthorization(panel, type) {
+  const status = panel.querySelector(".pit-drive-status");
+  const buttons = panel.querySelectorAll(".pit-drive-connect, .pit-drive-disconnect");
+  buttons.forEach((button) => { button.disabled = true; });
+  status.textContent = type === "DRIVE_CONNECT" ? "请在 Google 窗口中完成授权..." : "正在检查授权...";
+  try {
+    const result = await sendRuntimeMessageWithTimeout({ type }, 180000, "授权等待超时，请重试。");
+    if (!result?.ok) throw new Error(result?.error || "Google Drive 授权失败。");
+    status.textContent = result.connected ? "已连接 Google Drive，笔记将保存到指定 Notes 文件夹。" : result.message || "未连接 Google Drive，请点击授权。";
+    panel.querySelector(".pit-drive-disconnect").hidden = !result.connected;
+  } catch (error) {
+    status.textContent = humanizeRuntimeError(error);
+    panel.querySelector(".pit-drive-disconnect").hidden = true;
+  } finally {
+    buttons.forEach((button) => { button.disabled = false; });
+  }
 }
 
 function hydrateReaderPanel(panel, settings) {
@@ -1283,6 +1343,18 @@ function hydrateReaderPanel(panel, settings) {
       sendPanelQuestion(panel);
     }
   });
+
+  panel.querySelector(".pit-local-notes-settings").addEventListener("click", async () => {
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "OPEN_LOCAL_NOTES_SETTINGS" });
+      if (!response?.ok) throw new Error(response?.error || "无法打开本地保存设置。");
+    } catch (error) {
+      setPanelStatus(panel, humanizeRuntimeError(error));
+    }
+  });
+  panel.querySelector(".pit-drive-connect").addEventListener("click", () => updateDriveAuthorization(panel, "DRIVE_CONNECT"));
+  panel.querySelector(".pit-drive-disconnect").addEventListener("click", () => updateDriveAuthorization(panel, "DRIVE_DISCONNECT"));
+  updateDriveAuthorization(panel, "DRIVE_STATUS");
 
   const noteInput = panel.querySelector(".pit-panel-note");
   const noteRender = panel.querySelector(".pit-note-render");
@@ -1344,7 +1416,8 @@ function hydrateReaderPanel(panel, settings) {
         const previous = panel.__pitSettings;
         const configs = { ...previous.providerConfigs };
         configs[previous.provider] = { baseUrl: previous.baseUrl, model: previous.model, apiKey: previous.apiKey || "" };
-        const config = configs[control.value] || { ...getPanelProviderDefaults(control.value), apiKey: "" };
+        const config = migratePanelGroqModel(control.value, configs[control.value]
+          || { ...getPanelProviderDefaults(control.value), apiKey: "" });
         panel.querySelector(".pit-panel-base-url").value = config.baseUrl;
         panel.querySelector(".pit-panel-model-input").value = config.model;
         replaceSelectOptions(panel.querySelector(".pit-panel-model-select"), [{ value: config.model, label: config.model }]);
@@ -1362,7 +1435,7 @@ function hydrateReaderPanel(panel, settings) {
     setPanelStatus(panel, "正在翻译...");
     try {
       const result = await translatePage(readPanelSettings(panel));
-      setPanelStatus(panel, result.message || "已开始翻译。");
+      if (!result.cancelled) setPanelStatus(panel, result.message || "已开始翻译。");
     } catch (error) {
       setPanelStatus(panel, error?.message || String(error));
     }
@@ -1407,7 +1480,8 @@ function hydrateReaderPanel(panel, settings) {
 
 function applyExternalSettingsToPanel(panel, settings = {}) {
   if (!(panel instanceof HTMLElement) || !settings || !Object.keys(settings).length) return;
-  const next = { ...DEFAULT_OLLAMA, ...panel.__pitSettings, ...settings };
+  const merged = { ...DEFAULT_OLLAMA, ...panel.__pitSettings, ...settings };
+  const next = migratePanelGroqModel(merged.provider, merged);
   lastKnownSettings = { ...lastKnownSettings, ...next };
   panel.__pitSettings = next;
 
@@ -1487,7 +1561,7 @@ function startOverviewAfterTranslation() {
 }
 
 async function summarizePageForPopup(settings = {}) {
-  const page = getPageBundle();
+  const page = await readPageBundle();
   const response = await sendRuntimeMessageWithTimeout({
     type: "BUILD_ARTICLE_OVERVIEW",
     page,
@@ -1608,8 +1682,16 @@ function formatPanelLocalQaAnswer(panel, answer, sources = []) {
 
 function getPanelProviderDefaults(provider) {
   if (provider === "antLing") return { baseUrl: "https://api.ant-ling.com/v1", model: "Ling-3.0-flash" };
-  if (provider === "openaiCompatible") return { baseUrl: "https://api.groq.com/openai/v1", model: "llama-3.1-8b-instant" };
+  if (provider === "openaiCompatible") return { baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-20b" };
   return { baseUrl: DEFAULT_OLLAMA.baseUrl, model: DEFAULT_OLLAMA.model };
+}
+
+function migratePanelGroqModel(provider, config) {
+  if (provider === "openaiCompatible" && config.model === "llama-3.1-8b-instant"
+    && /^https:\/\/api\.groq\.com(?:\/|$)/i.test(config.baseUrl?.trim())) {
+    return { ...config, model: getPanelProviderDefaults(provider).model };
+  }
+  return config;
 }
 
 function readPanelSettings(panel) {
@@ -1670,11 +1752,15 @@ async function updatePanelModelFields(panel) {
 
   select.disabled = true;
   replaceSelectOptions(select, [{ value: current, label: "正在读取 Ollama 模型..." }]);
+  const baseUrl = panel.querySelector(".pit-panel-base-url")?.value.trim() || DEFAULT_OLLAMA.baseUrl;
+  const isCurrent = () => panel.querySelector(".pit-panel-provider")?.value === "ollama"
+    && baseUrl === (panel.querySelector(".pit-panel-base-url")?.value.trim() || DEFAULT_OLLAMA.baseUrl);
   try {
     const response = await chrome.runtime.sendMessage({
       type: "LIST_OLLAMA_MODELS",
-      baseUrl: panel.querySelector(".pit-panel-base-url")?.value.trim() || DEFAULT_OLLAMA.baseUrl
+      baseUrl
     });
+    if (!isCurrent()) return;
     if (!response?.ok) throw new Error(response?.error || "无法读取模型列表。");
     const models = response.models || [];
     if (!models.length) {
@@ -1687,6 +1773,7 @@ async function updatePanelModelFields(panel) {
     panel.__pitSettings = readPanelSettings(panel);
     setPanelStatus(panel, `已读取 ${models.length} 个本地模型。`);
   } catch (error) {
+    if (!isCurrent()) return;
     replaceSelectOptions(select, [{ value: current, label: current || "无法连接 Ollama" }]);
     setPanelStatus(panel, error?.message || String(error));
   } finally {
@@ -1761,7 +1848,7 @@ async function generateTweetPost(panel) {
       input,
       targetLanguage,
       settings: readPanelSettings(panel)
-    }, TWEET_GENERATION_TIMEOUT_MS, "生成超时，请稍后重试或换一个更轻的本地模型。");
+    }, TWEET_GENERATION_TIMEOUT_MS, "生成超时，请稍后重试或在设置中更换模型。");
     if (!response?.ok) throw new Error(response?.error || "生成失败。");
     const text = normalizeTweetPost(response.text || "");
     if (result) {
@@ -1817,7 +1904,7 @@ async function saveAskMarkdown(panel) {
       }
     }, 30000, "保存 Ask 超时，请稍后重试。");
     if (!response?.ok) throw new Error(response?.error || "保存失败。");
-    setPanelStatus(panel, `已保存：${response.filename}`);
+    setPanelStatus(panel, `已保存到 Google Drive 和本地：${response.filename}`);
   } catch (error) {
     setPanelStatus(panel, humanizeRuntimeError(error));
   }
@@ -1829,13 +1916,6 @@ async function savePanelMarkdown(panel) {
   if (isVisiblePanel) setPanelStatus(panel, "正在保存...");
   try {
     const settings = readPanelSettings(panel);
-    if (isAbsoluteSavePath(settings.saveDir)) {
-      if (isVisiblePanel) {
-        setPanelStatus(panel, "保存目录只能填下载目录下的子文件夹，例如 WebNotes。");
-        focusWithoutPageScroll(panel.querySelector(".pit-panel-save-dir"));
-      }
-      return;
-    }
     // All save entry points (header button, unsaved-note prompt and extension
     // shortcut) pass through here. Wait for the same draft before building the
     // payload so a newly-created hidden panel cannot export an empty note.
@@ -1862,7 +1942,7 @@ async function savePanelMarkdown(panel) {
     }, 30000, "保存超时，请稍后重试。");
     if (!response?.ok) throw new Error(response?.error || "保存失败。");
     clearNoteDraft(panel);
-    if (isVisiblePanel) setPanelStatus(panel, `已保存：${response.filename}`);
+    if (isVisiblePanel) setPanelStatus(panel, `已保存到 Google Drive 和本地：${response.filename}`);
   } catch (error) {
     if (isVisiblePanel) setPanelStatus(panel, humanizeRuntimeError(error));
   } finally {
@@ -2125,7 +2205,7 @@ async function runReaderActionFromMessage(message) {
     activateReaderTab(panel, "translate");
     setPanelStatus(panel, "正在翻译...");
     const result = await translatePage(readPanelSettings(panel));
-    setPanelStatus(panel, result.message || "已开始翻译。");
+    if (!result.cancelled) setPanelStatus(panel, result.message || "已开始翻译。");
     return result;
   }
 
@@ -2165,7 +2245,8 @@ async function runReaderActionFromMessage(message) {
 
 async function translateSelectionText(text) {
   const selected = normalizeSelectedText(text);
-  if (!selected || !shouldTranslateToSimplifiedChinese(selected)) {
+  const shouldTranslate = isXPage() ? shouldTranslateXText : shouldTranslateToSimplifiedChinese;
+  if (!selected || !shouldTranslate(selected)) {
     hideSelectionToolbar();
     return;
   }
@@ -3676,7 +3757,7 @@ async function refreshMarkColorsForCurrentTheme() {
 }
 
 async function loadPanelOverview(panel) {
-  const page = getPageBundle();
+  const page = await readPageBundle();
   const response = await sendRuntimeMessageWithTimeout({
     type: "BUILD_ARTICLE_OVERVIEW",
     page,
@@ -3746,7 +3827,7 @@ async function sendPanelQuestion(panel) {
   try {
     const response = await chrome.runtime.sendMessage({
       type: "ASK_ARTICLE",
-      page: getPageBundle(),
+      page: await readPageBundle(),
       question,
       allowWebSearch: readPanelSettings(panel).allowWebSearch,
       settings: readPanelSettings(panel)
@@ -4138,7 +4219,82 @@ function markdownToHtml(md) {
 }
 
 // ─── 段落收集 ─────────────────────────────────────────────────
-function collectBlocks() {
+// 新时间线的 article 在 li 内，正文有 lang 但没有 tweetText。不能把整个 li 当作原子段落。
+const X_POST_SELECTOR = 'article, [role="article"], [data-testid="tweet"], [data-testid="cellInnerDiv"]';
+const X_BODY_SELECTOR = '[data-testid="tweetText"], [data-testid="postText"]';
+const X_ARTICLE_SELECTOR = '[data-testid="twitterArticleReadView"], [data-testid="twitter-article-rich-text"]';
+const X_BLOCK_SELECTOR = [
+  X_BODY_SELECTOR,
+  `:is(${X_POST_SELECTOR}) :is(div[lang], span[lang], div[dir="auto"], p, [role="paragraph"])`,
+  ':is(main, [role="main"]) div[lang][dir="auto"]',
+  '[data-testid="twitter-article-title"]',
+  `:is(${X_ARTICLE_SELECTOR}) :is([data-block="true"], .public-DraftStyleDefault-block, p, h1, h2, h3, blockquote)`,
+  `.${PDF_BLOCK_CLASS}`
+].join(",");
+const X_SKIP_SELECTOR = [
+  SKIP_SELECTOR, "[hidden]", "a", "time", ".sr-only", '[role="button"]', '[role="group"]',
+  '[role="navigation"]', '[role="complementary"]', '[data-testid="User-Name"]',
+  '[data-testid="socialContext"]', '[data-testid="card.wrapper"]',
+  `.${ASK_PANEL_CLASS}`, `.${REPLACED_CLASS}`, ".pit-curtain-original"
+].join(",");
+
+async function waitForXBlocks(run) {
+  const url = run?.url || location.href;
+  const start = Date.now();
+  while (!run?.cancelled && location.href === url) {
+    const blocks = collectXBlocks();
+    const elapsed = Date.now() - start;
+    if (elapsed >= X_CONTENT_WAIT_MS) return blocks;
+    if (blocks.length) {
+      if (!run || blocks.some(({ text }) => shouldTranslateXText(text))) return blocks;
+      // 原帖可能是中文，外语回复稍后才挂载。
+      if (elapsed >= 600 && !document.querySelector('[role="progressbar"], [aria-busy="true"]')) return blocks;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  if (!run) throw new Error("X 页面已切换，请重新读取。");
+  return [];
+}
+
+function collectXBlocks() {
+  const blocks = [];
+  for (const element of document.querySelectorAll(X_BLOCK_SELECTOR)) {
+    if (!(element instanceof HTMLElement) || element.closest(X_SKIP_SELECTOR)) continue;
+    // 优先完整正文，避免重复翻译内部的带语言标记的 span 或外层布局容器。
+    if (blocks.at(-1)?.element.contains(element)) continue;
+    if (element.querySelector(X_BODY_SELECTOR)) continue;
+    if (element.matches('div[dir="auto"]:not([lang])') && !element.matches(X_BODY_SELECTOR)
+      && element.querySelector("div[lang], article, time, [role='group']")) continue;
+    if (!isVisible(element) && !(getComputedStyle(element).display === "contents" && hasVisibleTextRange(element))) continue;
+
+    const source = element.cloneNode(true);
+    if (element.hasAttribute(ORIGINAL_HTML_ATTR)) source.innerHTML = element.getAttribute(ORIGINAL_HTML_ATTR);
+    source.querySelectorAll(`button, [role="button"], [hidden], [aria-hidden="true"], .sr-only,
+      [data-testid="tweet-text-show-more-link"], .${TRANSLATION_CLASS}, .${REPLACED_CLASS}`)
+      .forEach((node) => node.remove());
+    source.querySelectorAll("img[alt]").forEach((image) => image.replaceWith(image.alt));
+    const text = domToMarkdownPreserveParagraphs(source);
+    if (!text) continue;
+    blocks.push({ element, text, hasFormat: hasFormatting(source) });
+    if (blocks.length >= MAX_BLOCKS_PER_RUN) break;
+  }
+  return blocks;
+}
+
+function shouldTranslateXText(text) {
+  // 只用可读文字判断语言，送给模型的原文仍保留链接、话题、金额和换行。
+  const readable = String(text)
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/(?:^|\s)(?:[\w-]+\.)+[a-z]{2,}(?:[\/…]\S*|(?=\s|$))/gi, " ")
+    .replace(/(?:https?:\/\/|www\.)\S+/gi, " ")
+    .replace(PROTECTED_INLINE_TOKEN_PATTERN, " ")
+    .replace(/[^\p{L}\p{M}]+/gu, " ").trim();
+  if ((readable.match(/\p{L}/gu) || []).length < 2) return false;
+  return shouldTranslateToSimplifiedChinese(readable, { skipNoiseCheck: true });
+}
+
+function collectBlocks(xBlocks) {
+  if (isXPage()) return (xBlocks || collectXBlocks()).filter(({ text }) => shouldTranslateXText(text));
   const seen = new Set();
   const candidates = Array.from(document.querySelectorAll(BLOCK_SELECTOR))
     .filter((el) => {
@@ -4158,6 +4314,7 @@ function collectBlocks() {
 }
 
 function collectBundleBlocks() {
+  if (isXPage()) return collectXBlocks();
   const contentRoot = findBestArticleContentRoot() || document.body;
   if (!contentRoot) return [];
   const seen = new Set();
@@ -4182,10 +4339,6 @@ function collectBundleBlocks() {
 }
 
 function findBestArticleContentRoot() {
-  if (isXPage()) {
-    return document.querySelector("main, [role='main']") || document.body;
-  }
-
   const selectors = [
     "article", "main article", "[role='article']",
     "main", "[role='main']",
@@ -4593,12 +4746,16 @@ function isXPage() {
 }
 
 // ─── 缓存 ────────────────────────────────────────────────────
+function translationCacheKey(text) {
+  // X 长帖展开后，前 512 个字符可能完全相同。
+  return CACHE_PREFIX + hashText(text, isXPage() ? text.length : 512);
+}
 function getCacheEntry(text) {
-  const cached = getSessionValue(CACHE_PREFIX + hashText(text));
+  const cached = getSessionValue(translationCacheKey(text));
   return cached ? formatTranslationResult(cached) : null;
 }
 function setCacheEntry(text, translation) {
-  setSessionValue(CACHE_PREFIX + hashText(text), formatTranslationResult(translation));
+  setSessionValue(translationCacheKey(text), formatTranslationResult(translation));
 }
 function getSessionValue(key) {
   try   { return sessionStorage.getItem(key) || null; }
@@ -4608,9 +4765,9 @@ function setSessionValue(key, value) {
   try   { sessionStorage.setItem(key, value); }
   catch { /* 忽略 quota 错误 */ }
 }
-function hashText(text) {
+function hashText(text, limit = 512) {
   let h = 5381;
-  for (let i = 0; i < Math.min(text.length, 512); i++) {
+  for (let i = 0; i < Math.min(text.length, limit); i++) {
     h = ((h << 5) + h) ^ text.charCodeAt(i);
     h >>>= 0;
   }
@@ -4623,7 +4780,7 @@ function splitByCache(blocks) {
     if (hit && isUsableTranslationResult(b.text, hit)) {
       cached.push({ block: b, translation: hit });
     } else {
-      if (hit) removeSessionValue(CACHE_PREFIX + hashText(b.text));
+      if (hit) removeSessionValue(translationCacheKey(b.text));
       uncached.push(b);
     }
   }
@@ -4662,11 +4819,11 @@ function formatTranslationResult(text) {
     .replace(/\n(?:[\t \u00A0]*\n)+/g, "\n")
     .trim();
 }
-function shouldTranslateToSimplifiedChinese(text) {
+function shouldTranslateToSimplifiedChinese(text, { skipNoiseCheck = false } = {}) {
   const value = normalizeText(text);
   if (value.length < 2) return false;
   if (isProtectedInlineTokenOnly(value)) return false;
-  if (isMostlyNonContent(value)) return false;
+  if (!skipNoiseCheck && isMostlyNonContent(value)) return false;
   if (hasTraditionalChineseSignal(value)) return true;
   if (isChineseDominantMixedText(value)) return false;
   if (hasChineseWithInlineTerm(value)) return false;
@@ -4876,18 +5033,24 @@ function humanizeStreamError(error, settings) {
     ? "请求超时"
     : (error?.message || String(error));
 
+  if (settings.provider === "antLing" && message.startsWith("蚂蚁百灵 API 请求失败（HTTP 429）")) {
+    return "百灵请求达到频率上限，请稍后再次点击翻译。";
+  }
+
   if (message.includes("Failed to fetch")) {
     return settings.provider === "ollama"
       ? "无法连接 Ollama，请确认 ollama serve 正在运行"
       : "无法连接在线翻译 API";
   }
 
-  if (message.includes("403")) {
+  if (settings.provider === "ollama" && message.includes("Ollama request failed: 403")) {
     return "Ollama 拒绝了扩展请求，请检查 OLLAMA_ORIGINS";
   }
 
   if (message.includes("timeout") || message.includes("请求超时")) {
-    return "模型响应超时，请重试、重启 Ollama 或换更小模型";
+    return settings.provider === "ollama"
+      ? "模型响应超时，请重试、重启 Ollama 或换更小模型"
+      : "在线翻译 API 响应超时，请稍后重试";
   }
 
   return `翻译失败：${message.slice(0, 120)}`;

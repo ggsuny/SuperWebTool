@@ -3,8 +3,20 @@
   "name": "Page Inline Translator",
   "description": "Translate English webpages in-place with replace or bilingual inline mode.",
   "version": "0.1.0",
-  "permissions": ["activeTab", "contextMenus", "downloads", "scripting", "storage", "tabs"],
-  "host_permissions": ["<all_urls>", "http://localhost/*", "http://127.0.0.1/*"],
+  "permissions": [
+    "activeTab",
+    "contextMenus",
+    "scripting",
+    "storage",
+    "tabs",
+    "identity",
+    "downloads"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
   "action": {
     "default_title": "Translate this page",
     "default_icon": {
@@ -27,7 +39,9 @@
         "vendor/pdf.min.js",
         "vendor/pdf.worker.min.js"
       ],
-      "matches": ["<all_urls>"]
+      "matches": [
+        "<all_urls>"
+      ]
     }
   ],
   "commands": {
@@ -55,10 +69,22 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["src/content.js"],
-      "css": ["src/content.css"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "src/content.js"
+      ],
+      "css": [
+        "src/content.css"
+      ],
       "run_at": "document_idle"
     }
-  ]
+  ],
+  "oauth2": {
+    "client_id": "383119889197-lon1e378nc7pc6nfi4l7j9kidja3r2av.apps.googleusercontent.com",
+    "scopes": [
+      "https://www.googleapis.com/auth/drive"
+    ]
+  }
 }

@@ -74,6 +74,7 @@ const controls = {
 
 let providerConfigs = {};
 let selectedProvider = "ollama";
+let ollamaModelRequest = 0;
 
 let askOverviewLoaded = false;
 let askOverviewMarkdown = "";
@@ -122,7 +123,8 @@ async function init() {
       apiKey: previous.apiKey
     };
     selectedProvider = controls.provider.value;
-    const config = providerConfigs[selectedProvider] || { ...getProviderDefaults(selectedProvider), apiKey: "" };
+    const config = migrateGroqModel(selectedProvider, providerConfigs[selectedProvider]
+      || { ...getProviderDefaults(selectedProvider), apiKey: "" });
     controls.baseUrl.value = config.baseUrl;
     controls.model.value = config.model;
     controls.apiKey.value = config.apiKey || "";
@@ -151,7 +153,13 @@ async function init() {
   controls.localQaPickDirBtn.addEventListener("click", pickLocalQaDirectory);
   controls.localQaIndexBtn.addEventListener("click", reindexLocalQa);
   controls.localQaAskBtn.addEventListener("click", askLocalNotes);
+  document.querySelector("#localNotesSettingsBtn").addEventListener("click", () => {
+    chrome.tabs.create({ url: chrome.runtime.getURL("local-notes.html") });
+  });
   controls.saveNoteBtn.addEventListener("click", saveMarkdownNote);
+  document.querySelector("#driveConnectBtn").addEventListener("click", () => updateDriveAuthorization("DRIVE_CONNECT"));
+  document.querySelector("#driveDisconnectBtn").addEventListener("click", () => updateDriveAuthorization("DRIVE_DISCONNECT"));
+  updateDriveAuthorization("DRIVE_STATUS");
   controls.askQuestion.addEventListener("input", () => {
     resizeAskInput();
     saveUiState();
@@ -174,6 +182,25 @@ async function init() {
   });
 
   prewarmCurrentModel();
+}
+
+async function updateDriveAuthorization(type) {
+  const status = document.querySelector("#driveStatus");
+  const connect = document.querySelector("#driveConnectBtn");
+  const disconnect = document.querySelector("#driveDisconnectBtn");
+  connect.disabled = disconnect.disabled = true;
+  status.textContent = type === "DRIVE_CONNECT" ? "请在 Google 窗口中完成授权..." : "正在检查授权...";
+  try {
+    const result = await chrome.runtime.sendMessage({ type });
+    if (!result?.ok) throw new Error(result?.error || "Google Drive 授权失败。");
+    status.textContent = result.connected ? "已连接 Google Drive，笔记将保存到指定 Notes 文件夹。" : result.message || "未连接 Google Drive，请点击授权。";
+    disconnect.hidden = !result.connected;
+  } catch (error) {
+    status.textContent = error.message || String(error);
+    disconnect.hidden = true;
+  } finally {
+    connect.disabled = disconnect.disabled = false;
+  }
 }
 
 function bindTabs() {
@@ -276,7 +303,7 @@ async function saveMarkdownNote() {
     });
 
     if (!response?.ok) throw new Error(response?.error || "保存失败。");
-    setStatus("ok", `已保存：${response.filename}`);
+    setStatus("ok", `已保存到 Google Drive 和本地：${response.filename}`);
   } catch (error) {
     setStatus("error", error?.message || String(error));
   } finally {
@@ -521,13 +548,15 @@ async function sendToActiveTab(message) {
 async function loadSettings() {
   const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
   const settings = { ...DEFAULT_SETTINGS, ...stored, userNote: "" };
-  if (!stored.model || ["qwen2.5:1.5b", "qwen2.5:3b", "qwen3:8b"].includes(stored.model)) {
+  if (settings.provider === "ollama"
+    && (!stored.model || ["qwen2.5:1.5b", "qwen2.5:3b", "qwen3:8b"].includes(stored.model))) {
     settings.model = DEFAULT_SETTINGS.model;
   }
   return settings;
 }
 
 function applySettings(settings) {
+  settings = migrateGroqModel(settings.provider, settings);
   providerConfigs = { ...settings.providerConfigs };
   selectedProvider = settings.provider;
   controls.mode.value = settings.mode;
@@ -601,7 +630,7 @@ function getProviderDefaults(provider) {
   if (provider === "openaiCompatible") {
     return {
       baseUrl: "https://api.groq.com/openai/v1",
-      model: "llama-3.1-8b-instant"
+      model: "openai/gpt-oss-20b"
     };
   }
 
@@ -609,6 +638,14 @@ function getProviderDefaults(provider) {
     baseUrl: "http://localhost:11434",
     model: "qwen3.5:4b"
   };
+}
+
+function migrateGroqModel(provider, config) {
+  if (provider === "openaiCompatible" && config.model === "llama-3.1-8b-instant"
+    && /^https:\/\/api\.groq\.com(?:\/|$)/i.test(config.baseUrl?.trim())) {
+    return { ...config, model: getProviderDefaults(provider).model };
+  }
+  return config;
 }
 
 async function injectContentScript(tab) {
@@ -636,6 +673,7 @@ function isMissingReceiverError(error) {
 }
 
 async function updateProviderFields() {
+  ollamaModelRequest += 1;
   const isOnline = controls.provider.value !== "ollama";
   const defaults = getProviderDefaults(controls.provider.value);
   controls.baseUrl.placeholder = defaults.baseUrl;
@@ -651,15 +689,21 @@ async function updateProviderFields() {
 }
 
 async function loadOllamaModels() {
+  const request = ++ollamaModelRequest;
+  const baseUrl = controls.baseUrl.value.trim() || DEFAULT_SETTINGS.baseUrl;
   const preferredModel = controls.model.value.trim() || DEFAULT_SETTINGS.model;
+  const isCurrent = () => request === ollamaModelRequest
+    && controls.provider.value === "ollama"
+    && baseUrl === (controls.baseUrl.value.trim() || DEFAULT_SETTINGS.baseUrl);
   setModelSelectState("正在读取 Ollama 模型...", true);
 
   try {
     const response = await chrome.runtime.sendMessage({
       type: "LIST_OLLAMA_MODELS",
-      baseUrl: controls.baseUrl.value.trim() || DEFAULT_SETTINGS.baseUrl
+      baseUrl
     });
 
+    if (!isCurrent()) return;
     if (!response?.ok) throw new Error(response?.error || "无法读取 Ollama 模型列表。");
     const models = response.models || [];
 
@@ -690,6 +734,7 @@ async function loadOllamaModels() {
     await persistSettings();
     prewarmCurrentModel();
   } catch (error) {
+    if (!isCurrent()) return;
     setModelSelectState("无法连接 Ollama", true);
     controls.model.value = preferredModel;
     setStatus("error", error?.message || String(error));

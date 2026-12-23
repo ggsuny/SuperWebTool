@@ -1,3 +1,7 @@
+import { connectDrive, disconnectDrive, driveStatus, uploadMarkdown } from "./google-drive.mjs";
+
+import { saveLocalMarkdown } from "./local-notes.mjs";
+
 const DEFAULT_SETTINGS = {
   provider: "ollama",
   mode: "append",
@@ -27,6 +31,12 @@ const OLLAMA_TASK_TIMEOUT_MS = 45000;
 const OLLAMA_PREWARM_TIMEOUT_MS = 8000;
 const OLLAMA_WARM_TTL_MS = 25 * 60 * 1000;
 const ollamaWarmState = new Map();
+const ANT_LING_REQUEST_INTERVAL_MS = 600;
+const ANT_LING_MAX_RETRIES = 2;
+const ANT_LING_MAX_RETRY_WAIT_MS = 15000;
+const ANT_LING_BATCH_TIMEOUT_MS = 45000;
+let antLingRequestQueue = Promise.resolve();
+let nextAntLingRequestAt = 0;
 const CONTEXT_MENU_ITEMS = [
   { id: "pit_open_reader_panel", title: "打开页面阅读助手", contexts: ["page", "selection"] },
   { id: "pit_translate_current_page", title: "翻译当前页面", contexts: ["page", "selection"] },
@@ -96,6 +106,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  const driveActions = { DRIVE_CONNECT: connectDrive, DRIVE_DISCONNECT: disconnectDrive, DRIVE_STATUS: driveStatus };
+  if (Object.hasOwn(driveActions, message?.type)) {
+    driveActions[message.type]()
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: humanizeError(error) }));
+    return true;
+  }
+
+  if (message?.type === "OPEN_LOCAL_NOTES_SETTINGS") {
+    chrome.tabs.create({ url: chrome.runtime.getURL("local-notes.html") })
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: humanizeError(error) }));
+    return true;
+  }
+
   if (message?.type === "SAVE_MARKDOWN_NOTE") {
     saveMarkdownNote(message.page, message.note, message.options)
       .then((result) => sendResponse({ ok: true, ...result }))
@@ -141,14 +166,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "GENERATE_TWEET_POST") {
     generateTweetPost(message.input, message.targetLanguage, message.settings)
       .then((text) => sendResponse({ ok: true, text }))
-      .catch((error) => sendResponse({ ok: false, error: humanizeError(error) }));
+      .catch((error) => sendResponse({ ok: false, error: humanizeError(error, message.settings?.provider) }));
     return true;
   }
 
   if (message?.type === "TRANSLATE_BATCH") {
     translateBatch(message.texts, message.settings)
       .then((translations) => sendResponse({ ok: true, translations }))
-      .catch((error) => sendResponse({ ok: false, error: humanizeError(error) }));
+      .catch((error) => sendResponse({ ok: false, error: humanizeError(error, message.settings?.provider) }));
     return true;
   }
 
@@ -240,7 +265,10 @@ chrome.runtime.onConnect.addListener((port) => {
     if (message?.type !== "START_TRANSLATION_STREAM") return;
     controller = new AbortController();
     streamTranslationToPort(message.text, message.settings, port, controller)
-      .catch((error) => safePost(port, { type: "error", error: humanizeError(error) }));
+      .catch((error) => safePost(port, {
+        type: "error",
+        error: humanizeError(error, message.settings?.provider)
+      }));
   });
 
   port.onDisconnect.addListener(() => {
@@ -250,17 +278,86 @@ chrome.runtime.onConnect.addListener((port) => {
 
 function resolveProviderSettings(settings = {}) {
   const resolved = { ...DEFAULT_SETTINGS, ...settings };
+  if (resolved.provider === "ollama" && /^https?:\/\/api\.ant-ling\.com(?=[:/?#]|$)/i.test(resolved.baseUrl?.trim())) {
+    throw new Error("翻译后端选了 Ollama，但 API 地址属于百灵。请在设置中重新选择「蚂蚁百灵 AI」。");
+  }
   if (resolved.provider === "antLing") {
     resolved.baseUrl = settings.baseUrl?.trim() || "https://api.ant-ling.com/v1";
     resolved.model = settings.model?.trim() || "Ling-3.0-flash";
     resolved.apiKey = settings.apiKey?.trim() || "";
     if (!resolved.apiKey) throw new Error("请先在设置中填写蚂蚁百灵 API Key。");
   }
+  if (isGroqProvider(resolved)) {
+    const model = resolved.model?.trim();
+    resolved.model = !model || model === "llama-3.1-8b-instant" ? "openai/gpt-oss-20b" : model;
+    resolved.apiKey = resolved.apiKey?.trim() || "";
+    if (!resolved.apiKey) throw new Error("请先在设置中填写 Groq API Key。");
+  }
   return resolved;
 }
 
+function isGroqProvider(settings) {
+  return settings.provider === "openaiCompatible" && /^https:\/\/api\.groq\.com(?:\/|$)/i.test(settings.baseUrl?.trim());
+}
+
 function onlineProviderOptions(settings) {
-  return settings.provider === "antLing" ? { thinking: { type: "disabled" } } : {};
+  if (settings.provider === "antLing") return { thinking: { type: "disabled" } };
+  if (isGroqProvider(settings) && settings.model === "openai/gpt-oss-20b") {
+    return { reasoning_effort: "low", include_reasoning: false };
+  }
+  return {};
+}
+
+function waitForAntLingRequest(delay, signal) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, delay);
+    function abort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+function queueAntLingRequest(endpoint, options) {
+  const { signal } = options;
+  const start = antLingRequestQueue.then(async () => {
+    signal?.throwIfAborted();
+    let wait = nextAntLingRequestAt - Date.now();
+    while (wait > 0) {
+      await waitForAntLingRequest(wait, signal);
+      signal?.throwIfAborted();
+      wait = nextAntLingRequestAt - Date.now();
+    }
+    nextAntLingRequestAt = Date.now() + ANT_LING_REQUEST_INTERVAL_MS;
+    // Release the next start slot while this response is still streaming.
+    return { response: fetch(endpoint, options) };
+  });
+  antLingRequestQueue = start.then(() => {}, () => {});
+  return start.then(({ response }) => response);
+}
+
+async function fetchOnlineProvider(settings, options) {
+  const endpoint = openAICompatibleChatEndpoint(settings.baseUrl);
+  if (settings.provider !== "antLing") return fetch(endpoint, options);
+
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await queueAntLingRequest(endpoint, options);
+    if (response.status !== 429) return response;
+
+    const retryAfter = response.headers?.get("Retry-After")?.trim();
+    const serverDelay = /^\d+$/.test(retryAfter || "")
+      ? Number(retryAfter) * 1000
+      : Date.parse(retryAfter) - Date.now();
+    const delay = Math.max(1000 * (2 ** attempt), serverDelay || 0);
+    nextAntLingRequestAt = Math.max(nextAntLingRequestAt, Date.now() + delay);
+    if (attempt >= ANT_LING_MAX_RETRIES || delay > ANT_LING_MAX_RETRY_WAIT_MS) return response;
+
+    await response.body?.cancel().catch(() => {});
+  }
 }
 
 async function streamTranslationToPort(text, settings = {}, port, controller) {
@@ -278,7 +375,9 @@ async function translateBatch(texts, settings = {}) {
   const cleanTexts = texts.map((text) => String(text || "").trim());
   if (!cleanTexts.length) return [];
 
-  if (["openaiCompatible", "antLing"].includes(resolved.provider)) {
+  if (resolved.provider === "antLing") return translateWithOpenAICompatible(cleanTexts, resolved);
+
+  if (resolved.provider === "openaiCompatible") {
     try {
       return await translateWithOpenAICompatible(cleanTexts, resolved);
     } catch (onlineError) {
@@ -358,13 +457,13 @@ async function translateWithOllama(texts, settings) {
 }
 
 async function translateWithOpenAICompatible(texts, settings) {
-  const endpoint = openAICompatibleChatEndpoint(settings.baseUrl);
   const headers = { "Content-Type": "application/json" };
   if (settings.apiKey) headers.Authorization = `Bearer ${settings.apiKey}`;
 
-  const response = await fetch(endpoint, {
+  const response = await fetchOnlineProvider(settings, {
     method: "POST",
     headers,
+    ...(settings.provider === "antLing" && { signal: AbortSignal.timeout(ANT_LING_BATCH_TIMEOUT_MS) }),
     body: JSON.stringify({
       model: settings.model,
       ...onlineProviderOptions(settings),
@@ -374,7 +473,7 @@ async function translateWithOpenAICompatible(texts, settings) {
   });
 
   if (!response.ok) {
-    throw new Error(`API request failed: ${response.status} ${await response.text()}`);
+    throw await onlineTranslationError(response, settings);
   }
 
   const data = await response.json();
@@ -382,11 +481,10 @@ async function translateWithOpenAICompatible(texts, settings) {
 }
 
 async function streamOpenAICompatibleToPort(text, settings = {}, port, controller) {
-  const endpoint = openAICompatibleChatEndpoint(settings.baseUrl);
   const headers = { "Content-Type": "application/json" };
   if (settings.apiKey) headers.Authorization = `Bearer ${settings.apiKey}`;
 
-  const response = await fetch(endpoint, {
+  const response = await fetchOnlineProvider(settings, {
     method: "POST",
     headers,
     signal: controller.signal,
@@ -409,7 +507,7 @@ async function streamOpenAICompatibleToPort(text, settings = {}, port, controlle
   });
 
   if (!response.ok) {
-    throw new Error(`API request failed: ${response.status} ${await response.text()}`);
+    throw await onlineTranslationError(response, settings);
   }
 
   const reader = response.body.getReader();
@@ -456,6 +554,20 @@ async function streamOpenAICompatibleToPort(text, settings = {}, port, controlle
   if (!controller.signal.aborted) {
     safePost(port, { type: "done", text: stripModelNoise(accumulated) });
   }
+}
+
+async function onlineTranslationError(response, settings) {
+  const label = settings.provider === "antLing" ? "蚂蚁百灵 API"
+    : isGroqProvider(settings) ? "Groq API" : "OpenAI-compatible API";
+  const body = await response.text();
+  let detail = body;
+  try {
+    const message = JSON.parse(body)?.error?.message;
+    if (typeof message === "string") detail = message;
+  } catch {
+    // Some gateways return a plain-text error body.
+  }
+  return new Error(`${label} 请求失败（HTTP ${response.status}）：${detail}`);
 }
 
 async function streamOllamaToPort(text, settings = {}, port, controller) {
@@ -548,7 +660,8 @@ async function streamOllamaToPort(text, settings = {}, port, controller) {
 }
 
 async function listOllamaModels(baseUrl = DEFAULT_SETTINGS.baseUrl) {
-  const response = await fetch(joinUrl(baseUrl, "/api/tags"));
+  const settings = resolveProviderSettings({ baseUrl });
+  const response = await fetch(joinUrl(settings.baseUrl, "/api/tags"));
   if (!response.ok) {
     throw new Error(`Ollama model list failed: ${response.status} ${await response.text()}`);
   }
@@ -563,8 +676,8 @@ async function listOllamaModels(baseUrl = DEFAULT_SETTINGS.baseUrl) {
 }
 
 async function prewarmOllama(settings = {}) {
-  const resolved = { ...DEFAULT_SETTINGS, ...settings };
-  if (resolved.provider !== "ollama") return;
+  if ((settings.provider ?? DEFAULT_SETTINGS.provider) !== "ollama") return;
+  const resolved = resolveProviderSettings(settings);
   const warmKey = getOllamaWarmKey(resolved);
   const now = Date.now();
   const existing = ollamaWarmState.get(warmKey);
@@ -646,18 +759,22 @@ async function saveMarkdownNote(page = {}, note = "", options = {}) {
   const markdown = cleanMarkdownForExport(
     buildMarkdownNote({ ...page, originalSummary }, savedNote, options, noteTitle)
   );
-  const saveDir = sanitizePathPart(options.saveDir || "page-notes");
-  const filename = `${saveDir}/${makeMarkdownFilename(noteTitle)}`;
-  const dataUrl = `data:text/markdown;charset=utf-8,${encodeURIComponent(`\uFEFF${markdown}`)}`;
-
-  await chrome.downloads.download({
-    url: dataUrl,
-    filename,
-    conflictAction: "uniquify",
-    saveAs: false
-  });
-
-  return { filename };
+  const filename = makeMarkdownFilename(noteTitle);
+  const content = `\uFEFF${markdown}`;
+  const [cloud, local] = await Promise.allSettled([
+    uploadMarkdown(filename, content),
+    saveLocalMarkdown(filename, content, options.saveDir)
+  ]);
+  if (cloud.status === "rejected" || local.status === "rejected") {
+    const cloudMessage = cloud.status === "fulfilled"
+      ? `Google Drive 已保存（${cloud.value.filename}）`
+      : `Google Drive 保存失败：${cloud.reason?.message || cloud.reason}`;
+    const localMessage = local.status === "fulfilled"
+      ? `本地已保存（${local.value.filename}）`
+      : `本地保存失败：${local.reason?.message || local.reason}`;
+    throw new Error(`${cloudMessage}；${localMessage}。草稿已保留，重试前请检查已保存的文件。`);
+  }
+  return { ...cloud.value, local: local.value };
 }
 
 async function buildOriginalSummaryForNote(page = {}, settings = {}) {
@@ -784,7 +901,7 @@ async function chatWithConfiguredProvider(settings = {}, messages, options = {})
   if (resolved.apiKey) headers.Authorization = `Bearer ${resolved.apiKey}`;
 
   try {
-    const response = await fetch(openAICompatibleChatEndpoint(resolved.baseUrl), {
+    const response = await fetchOnlineProvider(resolved, {
       method: "POST",
       headers,
       signal: controller.signal,
@@ -797,7 +914,7 @@ async function chatWithConfiguredProvider(settings = {}, messages, options = {})
       })
     });
     if (!response.ok) {
-      throw new Error(`API request failed: ${response.status} ${await response.text()}`);
+      throw await onlineTranslationError(response, resolved);
     }
     const data = await response.json();
     return data?.choices?.[0]?.message?.content || "";
@@ -932,10 +1049,15 @@ function getWebpageTitle(page = {}) {
   return title || "网页笔记";
 }
 
+function isXContent(page) {
+  return page.sourceType === "x" || /^(?:https?:\/\/)?(?:[\w-]+\.)*(?:x|twitter)\.com(?:\/|$)/i.test(page.url || "");
+}
+
 async function buildArticleOverview(page = {}, settings = {}) {
-  const isX = page.sourceType === "x" || /(^|\.)x\.com\//i.test(page.url || "") || /(^|\.)twitter\.com\//i.test(page.url || "");
+  const isX = isXContent(page);
   const articleText = (isX ? pageToXConversationText(page) : pageToArticleText(page)).slice(0, 18000);
-  if (articleText.length < 80) throw new Error("文章内容太少，无法生成脉络。");
+  if (isX && !pageToArticleText(page)) throw new Error("尚未读取到 X 帖子正文。");
+  if (!isX && articleText.length < 80) throw new Error("文章内容太少，无法生成脉络。");
   const focus = String(settings.summaryPrompt || "").trim();
 
   const content = await chatWithLocalOllama(settings, [
@@ -976,7 +1098,7 @@ async function askArticle(page = {}, question = "", settings = {}, allowWebSearc
   if (!cleanedQuestion) throw new Error("问题不能为空。");
 
   const articleText = pageToArticleText(page).slice(0, 18000);
-  if (articleText.length < 80) throw new Error("文章内容太少，无法回答。");
+  if (articleText.length < (isXContent(page) ? 1 : 80)) throw new Error("文章内容太少，无法回答。");
 
   const draft = await askFromArticleOnly(page, articleText, cleanedQuestion, settings);
   if (!draft.needsSearch || !allowWebSearch) {
@@ -1075,7 +1197,7 @@ async function generateTweetPost(input = "", targetLanguage = "English", setting
   const idea = String(input || "").trim();
   if (!idea) throw new Error("内容不能为空。");
 
-  const raw = await chatWithLocalOllama(settings, [
+  const raw = await chatWithConfiguredProvider(settings, [
     {
       role: "system",
       content: [
@@ -1575,12 +1697,14 @@ function openAICompatibleChatEndpoint(baseUrl) {
   return `${normalized}/v1/chat/completions`;
 }
 
-function humanizeError(error) {
+function humanizeError(error, provider = "ollama") {
   const message = error?.message || String(error);
-  if (error?.name === "AbortError" || message.includes("aborted") || message.includes("abort")) {
+  const isOllama = provider === "ollama";
+  if (["AbortError", "TimeoutError"].includes(error?.name) || (isOllama && /abort/i.test(message))) {
+    if (!isOllama) return "在线翻译 API 响应超时，请稍后重试。";
     return "Ollama 响应超时。请稍后重试、重启 Ollama，或在设置中选择更小的模型。";
   }
-  if (message.includes("Ollama request failed: 403")) {
+  if (isOllama && message.includes("Ollama request failed: 403")) {
     return [
       "Ollama 拒绝了 Chrome 扩展请求（403）。",
       "请放行扩展来源后重启 Ollama：",
@@ -1589,6 +1713,7 @@ function humanizeError(error) {
     ].join(" ");
   }
   if (message.includes("Failed to fetch")) {
+    if (!isOllama) return "无法连接在线翻译 API。";
     return "无法连接翻译后端。若使用 Ollama，请确认 ollama serve 正在运行。";
   }
   return message.slice(0, 500);

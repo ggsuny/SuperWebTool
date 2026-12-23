@@ -1,8 +1,13 @@
 {
   "scripts": {
-    "qa": "node scripts/local-qa-server.mjs"
+    "qa": "node scripts/local-qa-server.mjs",
+    "drive:setup": "node scripts/setup-drive-auth.mjs",
+    "drive:server": "node scripts/drive-auth-server.mjs"
   },
   "engines": {
     "node": ">=18"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0"
   }
 }
