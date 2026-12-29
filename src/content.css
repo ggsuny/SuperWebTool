@@ -1841,3 +1841,59 @@
     display: none;
   }
 }
+
+
+/* 短译文沿用原文布局。 */
+:is(.pit-translation, .pit-replaced)[data-state="done"][data-pit-length] {
+  font-family: var(--pit-translation-font, sans-serif) !important;
+  font-size: calc(18px * var(--pit-translation-scale, 1)) !important;
+  font-weight: 400 !important;
+  letter-spacing: 0.04em !important;
+  line-height: var(--pit-translation-line-height, 1.4) !important;
+}
+
+:is(.pit-translation, .pit-replaced)[data-state="done"][data-pit-length][data-pit-block="h2"] {
+  font-size: calc(22px * var(--pit-translation-scale, 1)) !important;
+  font-weight: 600 !important;
+}
+
+:is(.pit-translation, .pit-replaced)[data-state="done"][data-pit-length][data-pit-block="blockquote"] {
+  font-size: 17.2px !important;
+}
+
+:is(.pit-translation, .pit-replaced)[data-state="done"][data-pit-length][data-pit-length="short"] {
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: inherit !important;
+  opacity: 1 !important;
+  box-shadow: none !important;
+}
+
+:is(.pit-translation, .pit-replaced)[data-state="done"][data-pit-length][data-pit-length="long"]:is([data-pit-block="p"], [data-pit-block="div"], [data-pit-block="article"], [data-pit-block="section"], [data-pit-block="main"], [data-pit-block="blockquote"], :not([data-pit-block])) {
+  display: block !important;
+  box-sizing: border-box !important;
+  width: 100% !important;
+  max-width: 680px !important;
+  margin: 0 auto 1.4em !important;
+  padding: var(--pit-translation-padding, 12px) 10px !important;
+  color: inherit !important;
+  background-color: color-mix(in srgb, currentColor 5%, transparent) !important;
+  opacity: 1 !important;
+  text-align: justify !important;
+  overflow-wrap: anywhere !important;
+}
+
+:is(.pit-translation, .pit-replaced)[data-state="done"][data-pit-length][data-pit-length="long"][data-pit-block="h2"] {
+  margin: 2.2em auto 0.8em !important;
+  color: inherit !important;
+}
+
+:is(.pit-translation, .pit-replaced)[data-state="done"][data-pit-length][data-pit-length="long"][data-pit-block="blockquote"] {
+  margin: 1.5em 0 !important;
+  padding: var(--pit-translation-padding, 12px) 0.6em !important;
+  border-left: 3px solid color-mix(in srgb, currentColor 28%, transparent) !important;
+  background-color: color-mix(in srgb, currentColor 9%, transparent) !important;
+  color: inherit !important;
+}

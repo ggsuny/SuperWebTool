@@ -54,6 +54,8 @@ const DEFAULT_OLLAMA = {
   markHighlightColor: "#fff2a8",
   markHighlightColorLight: "#fff2a8",
   markHighlightColorDark: "#facc15",
+  translationPadding: 12,
+  translationFont: "sans",
   translationFontSize: 100,
   translationLineHeight: 1.4,
   noteSaveShortcut: "enter",
@@ -532,7 +534,7 @@ async function streamBlock(block, settings, run, style) {
     if (!isRenderedTranslationUsable(node, block.text)) {
       throw new Error("译文没有成功写入页面");
     }
-    node.dataset.state = "done";
+    markTranslationDone(node);
     if (block.text && finalText) setCacheEntry(block.text, finalText);
   } catch (err) {
     if (!run.cancelled) {
@@ -739,6 +741,12 @@ function restoreOriginalBlockAfterFailedReplacement(block, translationNode) {
   return true;
 }
 
+function markTranslationDone(node) {
+  const text = node.textContent.replace(/\s/g, "");
+  node.dataset.pitLength = Array.from(text).length < 12 ? "short" : "long";
+  node.dataset.state = "done";
+}
+
 function insertTranslationNode(block, translation, mode, style, settings = {}) {
   if (isAlreadyHandledBlock(block.element)) return;
   const formattedTranslation = formatTranslationResult(translation);
@@ -749,12 +757,12 @@ function insertTranslationNode(block, translation, mode, style, settings = {}) {
     applyTranslationTypography(node, settings, block.element);
   } else {
     const node = createStreamingNode(style, settings, block.element);
-    node.dataset.state = "done";
     if (block.hasFormat) {
       node.innerHTML = markdownToHtml(formattedTranslation);
     } else {
       node.textContent = formattedTranslation;
     }
+    markTranslationDone(node);
     placeTranslationNode(block.element, node);
   }
   block.element.setAttribute(PROCESSED_ATTR, "true");
@@ -801,12 +809,12 @@ function replaceBlock(block, translation) {
   }
   const wrapper = document.createElement("span");
   wrapper.className = REPLACED_CLASS;
-  wrapper.dataset.state = "done";
   if (block.hasFormat) {
     wrapper.innerHTML = markdownToHtml(translation);
   } else {
     wrapper.textContent = translation;
   }
+  markTranslationDone(wrapper);
   createCurtainReplaceTarget(block, wrapper);
   return wrapper;
 }
@@ -928,13 +936,34 @@ function isProtectedPlaceholderOnly(text) {
   return stripped === "";
 }
 
+const translationFonts = new Map([
+  ["sans", '"PingFang SC", "Noto Sans SC", "Hiragino Sans GB", sans-serif'],
+  ["serif", '"Songti SC", "Noto Serif SC", SimSun, serif'],
+  ["kai", 'Kaiti SC, KaiTi, cursive'],
+  ["page", "inherit"]
+]);
+
+function normalizeTranslationFont(value) {
+  return translationFonts.has(value) ? value : "sans";
+}
+
+function normalizeTranslationPadding(value) {
+  const pixels = Number(value);
+  return Number.isFinite(pixels) ? Math.min(40, Math.max(0, Math.round(pixels))) : 12;
+}
+
 function applyTranslationTypography(node, settings = {}, sourceElement = null) {
   const fontSize = normalizeFontSizePercent(settings.translationFontSize);
   const lineHeight = normalizeLineHeight(settings.translationLineHeight);
+  node.style.setProperty("--pit-translation-font", translationFonts.get(normalizeTranslationFont(settings.translationFont)));
+  node.style.setProperty("--pit-translation-padding", `${normalizeTranslationPadding(settings.translationPadding)}px`);
+  node.style.setProperty("--pit-translation-scale", String(fontSize / 100));
   node.style.setProperty("--pit-translation-font-size", `${fontSize}%`);
   node.style.setProperty("--pit-translation-line-height", String(lineHeight));
 
   if (sourceElement instanceof Element) {
+    const tag = sourceElement.tagName.toLowerCase();
+    node.dataset.pitBlock = sourceElement.closest("blockquote") ? "blockquote" : tag;
     copySourceFontStyle(node, sourceElement);
   }
 }
@@ -1247,6 +1276,8 @@ function openAskPanel(settings = {}, options = {}) {
     '<label class="pit-reader-field"><span>API Base URL</span><input class="pit-panel-base-url" placeholder="http://localhost:11434"></label>',
     '<label class="pit-reader-field"><span>API Key</span><input class="pit-panel-api-key" type="password" placeholder="仅在线 API 需要"></label>',
     '<label class="pit-reader-field pit-reader-range-field"><span>译文字号 <strong class="pit-font-size-value">100%</strong></span><input class="pit-panel-font-size" type="range" min="80" max="130" step="1"></label>',
+    '<label class="pit-reader-field pit-reader-range-field"><span>上下内边距 <strong class="pit-padding-value">12px</strong></span><input class="pit-panel-padding" type="range" min="0" max="40" step="1"></label>',
+    '<label class="pit-reader-field"><span>译文字体</span><select class="pit-panel-font"><option value="sans">黑体</option><option value="serif">宋体</option><option value="kai">楷体</option><option value="page">跟随网页</option></select></label>',
     '<label class="pit-reader-field pit-reader-range-field"><span>译文行距 <strong class="pit-line-height-value">1.4</strong></span><input class="pit-panel-line-height" type="range" min="1.1" max="1.9" step="0.05"></label>',
     '<label class="pit-reader-field"><span>标记样式</span><select class="pit-panel-mark-style"><option value="highlight">高亮 ==文字==</option><option value="bold">加粗 **文字**</option><option value="italic">斜体 *文字*</option><option value="boldItalic">加粗斜体 ***文字***</option><option value="code">代码 `文字`</option></select></label>',
     '<div class="pit-reader-color-grid">',
@@ -1322,6 +1353,8 @@ function hydrateReaderPanel(panel, settings) {
   panel.querySelector(".pit-panel-base-url").value = initial.baseUrl || DEFAULT_OLLAMA.baseUrl;
   panel.querySelector(".pit-panel-api-key").value = initial.apiKey || "";
   panel.querySelector(".pit-panel-font-size").value = normalizeFontSizePercent(initial.translationFontSize);
+  panel.querySelector(".pit-panel-padding").value = normalizeTranslationPadding(initial.translationPadding);
+  panel.querySelector(".pit-panel-font").value = normalizeTranslationFont(initial.translationFont);
   panel.querySelector(".pit-panel-line-height").value = normalizeLineHeight(initial.translationLineHeight);
   panel.querySelector(".pit-panel-mark-style").value = initial.markStyle || DEFAULT_OLLAMA.markStyle;
   panel.querySelector(".pit-panel-mark-color-light").value = getStoredMarkColor(initial, "light");
@@ -1386,6 +1419,8 @@ function hydrateReaderPanel(panel, settings) {
     ".pit-panel-base-url",
     ".pit-panel-api-key",
     ".pit-panel-font-size",
+    ".pit-panel-padding",
+    ".pit-panel-font",
     ".pit-panel-line-height",
     ".pit-panel-mark-style",
     ".pit-panel-mark-color-light",
@@ -1399,7 +1434,7 @@ function hydrateReaderPanel(panel, settings) {
   ].join(",")).forEach((control) => {
     const update = () => {
       panel.__pitSettings = readPanelSettings(panel);
-      if (control.matches(".pit-panel-font-size, .pit-panel-line-height")) {
+      if (control.matches(".pit-panel-font-size, .pit-panel-line-height, .pit-panel-padding, .pit-panel-font")) {
         updateTypographyLabels(panel);
         applyTranslationTypographyToPage(panel.__pitSettings);
       }
@@ -1493,6 +1528,8 @@ function applyExternalSettingsToPanel(panel, settings = {}) {
     [".pit-panel-base-url", next.baseUrl || DEFAULT_OLLAMA.baseUrl],
     [".pit-panel-api-key", next.apiKey || ""],
     [".pit-panel-font-size", normalizeFontSizePercent(next.translationFontSize)],
+    [".pit-panel-padding", normalizeTranslationPadding(next.translationPadding)],
+    [".pit-panel-font", normalizeTranslationFont(next.translationFont)],
     [".pit-panel-line-height", normalizeLineHeight(next.translationLineHeight)],
     [".pit-panel-mark-style", next.markStyle || DEFAULT_OLLAMA.markStyle],
     [".pit-panel-mark-color-light", getStoredMarkColor(next, "light")],
@@ -1714,6 +1751,8 @@ function readPanelSettings(panel) {
     baseUrl: panel.querySelector(".pit-panel-base-url")?.value.trim() || defaults.baseUrl,
     apiKey: panel.querySelector(".pit-panel-api-key")?.value.trim() || "",
     translationFontSize: normalizeFontSizePercent(panel.querySelector(".pit-panel-font-size")?.value),
+    translationPadding: normalizeTranslationPadding(panel.querySelector(".pit-panel-padding")?.value),
+    translationFont: normalizeTranslationFont(panel.querySelector(".pit-panel-font")?.value),
     translationLineHeight: normalizeLineHeight(panel.querySelector(".pit-panel-line-height")?.value),
     autoOpenPanel: panel.querySelector(".pit-panel-auto-open")?.checked !== false,
     saveDir: panel.querySelector(".pit-panel-save-dir")?.value.trim() || "page-notes",
@@ -2288,8 +2327,8 @@ async function translateSelectionText(text) {
     if (!isUsableTranslationResult(selected, finalText)) {
       throw new Error("模型没有返回有效的中文译文");
     }
-    target.dataset.state = "done";
     renderer.finish(finalText);
+    markTranslationDone(target);
   } catch (error) {
     target.dataset.state = "error";
     const partialText = renderer.getText();
@@ -3403,6 +3442,8 @@ function persistPanelSettings(settings) {
     baseUrl: settings.baseUrl,
     apiKey: settings.apiKey,
     translationFontSize: settings.translationFontSize,
+    translationPadding: settings.translationPadding,
+    translationFont: settings.translationFont,
     translationLineHeight: settings.translationLineHeight,
     autoOpenPanel: settings.autoOpenPanel,
     saveDir: settings.saveDir,
@@ -3452,6 +3493,8 @@ function applyPanelResize(panel, state, clientX, clientY) {
 function updateTypographyLabels(panel) {
   const fontSize = normalizeFontSizePercent(panel.querySelector(".pit-panel-font-size")?.value);
   const lineHeight = normalizeLineHeight(panel.querySelector(".pit-panel-line-height")?.value);
+  const padding = normalizeTranslationPadding(panel.querySelector(".pit-panel-padding")?.value);
+  panel.querySelector(".pit-padding-value").textContent = `${padding}px`;
   const fontLabel = panel.querySelector(".pit-font-size-value");
   const lineLabel = panel.querySelector(".pit-line-height-value");
   if (fontLabel) fontLabel.textContent = `${fontSize}%`;

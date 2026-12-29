@@ -11,6 +11,8 @@ const DEFAULT_SETTINGS = {
   markHighlightColor: "#fff2a8",
   markHighlightColorLight: "#fff2a8",
   markHighlightColorDark: "#facc15",
+  translationPadding: 12,
+  translationFont: "sans",
   translationFontSize: 100,
   translationLineHeight: 1.4,
   noteSaveShortcut: "enter",
